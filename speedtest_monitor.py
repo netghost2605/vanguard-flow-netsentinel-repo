@@ -2448,15 +2448,60 @@ class SpeedDB:
 
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
+def _nm_move_user_data(old_dir, new_dir):
+    """Copy the speed history and settings out of the old Temp folder, once.
+
+    They used to live in %TEMP%\\speedtest_monitor, which Windows clean-up tools
+    empty - on 21 Nov 2026 that wiped the whole history. Copies only what the
+    new folder does not have yet, so it never overwrites anything. The old
+    files are left where they are. Returns False if the new folder is unusable.
+    """
+    import shutil, sqlite3
+    try:
+        new_dir.mkdir(parents=True, exist_ok=True)
+        _probe = new_dir / '.nm_write_test'
+        _probe.write_text('ok'); _probe.unlink()
+    except Exception:
+        _exc_debug('_nm_move_user_data.mkdir')
+        return False
+    for name in ('speedtest_config.json', 'speedtest_data.json', 'history_restore.json'):
+        src, dst = old_dir / name, new_dir / name
+        try:
+            if src.exists() and not dst.exists():
+                shutil.copy2(src, dst)
+                log.info('[data] copied %s to %s', name, new_dir)
+        except Exception:
+            _exc('_nm_move_user_data.' + name)
+    src, dst = old_dir / 'speedtest_data.db', new_dir / 'speedtest_data.db'
+    try:
+        if src.exists() and not dst.exists():
+            # sqlite's backup API, not a file copy: the history can sit in the
+            # -wal file next to the database, and backup() takes both.
+            a = sqlite3.connect(str(src)); b = sqlite3.connect(str(dst))
+            try:
+                a.backup(b)
+            finally:
+                b.close(); a.close()
+            log.info('[data] copied the speed database to %s', new_dir)
+    except Exception:
+        _exc('_nm_move_user_data.db')
+    return True
+
+
 if getattr(sys, 'frozen', False):
     import shutil, tempfile
     bundled_speedtest = Path(sys._MEIPASS) / "speedtest.exe"
     temp_dir = Path(tempfile.gettempdir()) / "speedtest_monitor"
     temp_dir.mkdir(exist_ok=True)
     SPEEDTEST_PATH = str(temp_dir / "speedtest.exe")
-    DATA_FILE      = str(temp_dir / "speedtest_data.json")
-    CONFIG_FILE    = str(temp_dir / "speedtest_config.json")
-    DB_FILE        = str(temp_dir / "speedtest_data.db")
+    # History and settings live in %LOCALAPPDATA%\\NetworkMonitor (the folder the
+    # Wi-Fi features already use), not in Temp, which clean-up tools empty.
+    _nm_user_dir = Path(os.environ.get('LOCALAPPDATA') or str(Path.home())) / 'NetworkMonitor'
+    if not _nm_move_user_data(temp_dir, _nm_user_dir):
+        _nm_user_dir = temp_dir          # new folder unusable: keep the old one
+    DATA_FILE      = str(_nm_user_dir / "speedtest_data.json")
+    CONFIG_FILE    = str(_nm_user_dir / "speedtest_config.json")
+    DB_FILE        = str(_nm_user_dir / "speedtest_data.db")
     # A speed-test CLI is no longer bundled (Ookla's licence forbids
     # redistribution), so this must cope with the binary being absent: fall
     # back to whatever the user has installed rather than crashing at import.
@@ -23589,6 +23634,8 @@ class SpeedTestMonitor:
                 import shutil
                 shutil.copy2(DATA_FILE, DATA_FILE + '.bak')
                 print(f'  Migrated {n} records to SQLite. JSON backed up as {DATA_FILE}.bak')
+            self._import_history_restore()
+        self._switch_to_librespeed_once()
         self.data    = self._load_data()
         self.current_view   = "Today"
         self.history_offset = 0
@@ -23663,6 +23710,46 @@ class SpeedTestMonitor:
             return True
 
     # ── Config / data persistence ──────────────────────────────────────────────
+    def _import_history_restore(self):
+        """Load history_restore.json (put next to the database by hand, e.g. after
+        the history was lost) once. Rows already in the database are skipped;
+        the file is renamed afterwards so it never runs twice."""
+        try:
+            rp = Path(DB_FILE).parent / 'history_restore.json'
+            if not rp.exists():
+                return
+            n = self._db.import_from_json(str(rp))
+            done = rp.with_name('history_restore.imported.json')
+            if done.exists():
+                done.unlink()
+            rp.rename(done)
+            log.info('[data] restored %d speed tests from %s', n, rp)
+        except Exception:
+            _exc('_import_history_restore')
+
+    def _switch_to_librespeed_once(self):
+        """One time: use librespeed-cli (open source, no request limit) when it
+        is installed. Ookla's CLI refuses tests with 'Limit reached' after too
+        many runs. The previous CLI is kept as a fallback if librespeed fails."""
+        try:
+            if self.config.get('engine_librespeed_v1'):
+                return
+            found, eng = _nm_st_find()
+            if found and eng == 'librespeed':
+                old = (self.config.get('speedtest_path') or '').strip()
+                if old and 'librespeed' not in old.lower():
+                    self.config['speedtest_fallback_path'] = old
+                elif not old and Path(_DEFAULT_SPEEDTEST_PATH).exists() \
+                        and 'librespeed' not in _DEFAULT_SPEEDTEST_PATH.lower():
+                    self.config['speedtest_fallback_path'] = _DEFAULT_SPEEDTEST_PATH
+                self.config['speedtest_path'] = found
+                log.info('[speedtest] now using librespeed-cli (%s); fallback: %s',
+                         found, self.config.get('speedtest_fallback_path') or 'none')
+            self.config['engine_librespeed_v1'] = True
+            self._save_config()
+        except Exception:
+            _exc('_switch_to_librespeed_once')
+
     def _load_config(self):
         defs = {"theme": "Ocean", "custom": None,
                 "speedtest_path": "", "tshark_path": "", "dns_hosts": "", "interval_minutes": 5, "web_port": 8765,
@@ -23720,7 +23807,7 @@ class SpeedTestMonitor:
                             'alert_webhook', 'alert_debounce_min',
                             'alert_dl_below', 'alert_ul_below', 'alert_ping_above',
                             'alert_jitter_above', 'alert_loss_above', 'alert_bloat_above',
-                            'bloat_host', 'ssl_cert', 'ssl_key'):
+                            'bloat_host', 'ssl_cert', 'ssl_key', 'speedtest_fallback_path'):
                     v = loaded.get(key, '')
                     # Accept numbers as well as strings. web_port and
                     # interval_minutes are SAVED as ints, so an isinstance(str)
@@ -23735,7 +23822,8 @@ class SpeedTestMonitor:
                 # survive a restart.
                 # Boolean keys need restoring explicitly for the same reason.
                 for _bkey in ('alerts_enabled', 'debug_logging',
-                              'skip_privilege_warning', 'firewall_drop_logging', 'startup_windows'):
+                              'skip_privilege_warning', 'firewall_drop_logging', 'startup_windows',
+                              'engine_librespeed_v1'):
                     if _bkey in loaded:
                         defs[_bkey] = bool(loaded[_bkey])
             except Exception:
@@ -23909,6 +23997,11 @@ class SpeedTestMonitor:
                     dl, ul, pg = _res['download'], _res['upload'], _res['ping']
                 else:
                     print(f"   {_eng} failed: {_res['error'][:120]}")
+                    log.warning('[speedtest] %s failed: %s', _eng, _res['error'][:300])
+                    _fb = (self.config.get('speedtest_fallback_path') or '').strip()
+                    if _fb and _fb != exe and Path(_fb).exists():
+                        log.info('[speedtest] trying the fallback %s', _fb)
+                        exe = _fb
 
             if dl is None:
                 r = subprocess.run(
@@ -23917,6 +24010,9 @@ class SpeedTestMonitor:
                 print(f"   JSON attempt: exit={r.returncode}")
                 if r.stderr.strip():
                     print(f"   stderr: {r.stderr.strip()[:300]}")
+                if r.returncode != 0:
+                    log.warning('[speedtest] %s exit %s: %s', os.path.basename(str(exe)),
+                                r.returncode, ' '.join((r.stderr or r.stdout or '').split())[:300])
                 if r.returncode == 0:
                     try:
                         st = json.loads(r.stdout.strip())
@@ -24019,6 +24115,7 @@ class SpeedTestMonitor:
             except Exception:
                 _exc_debug('run_speedtest')
             print(f" ✗ {e}")
+            log.warning('[speedtest] failed: %s', e)
             # A failed speedtest with no connectivity is an outage worth alerting on.
             try:
                 if _nm_ping_once('1.1.1.1') is None:
@@ -46350,10 +46447,14 @@ class _ThreeDServer:
             if len(a) <= cap:
                 return a
             step = len(a) / float(cap)
-            return [a[int(i * step)] for i in range(cap)]
+            return [a[int(i * step)] for i in range(cap - 1)] + [a[-1]]   # keep the newest
         handler._json(200, {'ok': True, 'range': rng,
                             'timestamps': ds(ts), 'download': ds(dl), 'upload': ds(ul),
                             'ping': ds(pg), 'dns': ds(dns),
+                            # DNS checks run on their own clock; the 3D dashboard places
+                            # them by time. Empty when the lengths don't line up.
+                            'dns_ts': ds(d.get('dns_timestamps', []) or [])
+                                      if len(d.get('dns_timestamps', []) or []) == len(dns) else [],
                             'stats': {'download': st_dl, 'upload': st_ul,
                                       'ping': st_pg, 'dns': st_dns}})
 
@@ -52211,7 +52312,7 @@ $('aiBtn').addEventListener('click',async function(){
 });
 (function(){
  var W=[
-  {t:'TOPOLOGY',ic:'nodes',items:[{l:'3D Topology',s:'Interactive network globe',h:'/3d'},{l:'Flow Talkers',s:'Top bandwidth flows',h:'/sankey'},{l:'Top Talkers',s:'Busiest hosts by bytes',h:'/talkers'}]},
+  {t:'TOPOLOGY',ic:'nodes',items:[{l:'3D Topology',s:'Interactive network globe',h:'/3d'},{l:'Flow Talkers',s:'Top bandwidth flows',h:'/sankey'},{l:'Top Talkers',s:'Busiest hosts by bytes',h:'/talkers'},{l:'3D Dashboard',s:'Speed history in 3D',h:'/dashboard3d'}]},
   {t:'MONITOR',ic:'bell',items:[{l:'Remote Agents',s:'Other sites reporting in',h:'/agents'},{l:'Alerts & Devices',s:'Alerts, devices, latency',h:'/monitor'},{l:'VDI Sessions',s:'Blast / PCoIP / RDP',h:'/vdi'},{l:'Wi-Fi',s:'Signal, activity, signal map',h:'/wifi'},{l:'Honeypot',s:'T-Pot: who is probing you',h:'/tpot'},{l:'Threat Radar',s:'Where threats come from',h:'/threats'},{l:'Live Threat Map',s:'Radware map + your traffic',h:'/livemap'}]},
   {t:'ANALYTICS',ic:'chart',items:[{l:'Analytics & AI',s:'Stats and AI briefing',h:'/analytics'},{l:'Full HTML Report',s:'Self-contained report',h:'/api/report'}]},
   {t:'EXPORT',ic:'download',items:[{l:'Download CSV',s:'Speed & DNS history',h:'/api/export?fmt=csv'},{l:'Download JSON',s:'Raw history data',h:'/api/export?fmt=json'}]},
@@ -54404,6 +54505,452 @@ refresh(); setInterval(refresh, 15000);
         _html = _html.replace('</script></body></html>',
                                '</script>' + self._nm_ai_widget_html() + '</body></html>', 1)
         return _html
+
+    def _dash_live(self):
+        """Small once-a-second feed for /dashboard3d: interface byte counters
+        (the page turns the deltas into Mbps), the test interval and the time
+        of the last test (for 'Next test in')."""
+        out = {'t': time.time(), 'build': _NM_BUILD_ID}
+        try:
+            import psutil as _ps
+            c = _ps.net_io_counters()
+            out['rx'] = c.bytes_recv; out['tx'] = c.bytes_sent
+        except Exception:
+            out['rx'] = out['tx'] = None
+        mon = getattr(self, '_monitor', None)
+        try:
+            out['interval_min'] = mon._interval_minutes
+        except Exception:
+            out['interval_min'] = None
+        try:
+            ts = (getattr(mon, 'data', {}) or {}).get('timestamps', []) or []
+            out['last_ts'] = ts[-1] if ts else None
+        except Exception:
+            out['last_ts'] = None
+        return out
+
+    def _build_dash3d_html(self):
+        """/dashboard3d - the main window's speed history drawn as four glowing
+        walls (download, upload, ping, DNS) on a blue metal plate. Data comes
+        from /api/history and /api/dash_live."""
+        _html = r'''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetSentinel 3D Dashboard</title>
+<style>
+:root{
+  --bg:#060a1c; --bg2:#080d24; --card:rgba(12,19,48,.84); --line:#1a2450; --line2:#28356e;
+  --ink:#e4ebff; --ink2:#8b99c4; --ink3:#56628a; --acc:#5ef0ff;
+  --disp:Bahnschrift,"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
+  --mono:"Cascadia Mono",Consolas,"DejaVu Sans Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--bg);color:var(--ink2);font:12px/1.35 var(--mono);overflow:hidden}
+#app{position:fixed;inset:0;display:grid;grid-template-rows:52px 1fr 30px}
+.cap{font:600 10px var(--disp);letter-spacing:.2em;text-transform:uppercase;color:var(--ink3)}
+#top{display:flex;align-items:center;gap:12px;padding:0 16px 0 14px;background:var(--bg2);border-bottom:1px solid var(--line);z-index:3}
+.back{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;color:var(--acc);border:1px solid var(--line2);background:#0a1028;text-decoration:none;font-size:15px}
+.back:hover{background:#14204c}
+h1{font:600 15px var(--disp);letter-spacing:.09em;color:var(--ink);white-space:nowrap}
+h1 span{color:var(--ink2);font-weight:400}
+.seg{display:flex;gap:2px;padding:3px;background:#0a1028;border:1px solid var(--line);border-radius:10px}
+.seg button{appearance:none;border:0;background:none;color:var(--ink2);font:600 11px var(--disp);letter-spacing:.08em;padding:7px 13px;border-radius:7px;cursor:pointer;white-space:nowrap}
+.seg button.on{background:#14204c;color:var(--acc);box-shadow:inset 0 0 0 1px var(--line2)}
+.tool{appearance:none;border:1px solid var(--line);background:#0a1028;color:var(--ink2);font:600 10px var(--disp);letter-spacing:.14em;padding:8px 12px;border-radius:9px;cursor:pointer;white-space:nowrap}
+.tool.on{color:var(--acc);border-color:var(--line2);background:#14204c}
+.sp{flex:1}
+.clock{font:500 13px var(--mono);color:var(--ink2)}
+.live{display:flex;align-items:center;gap:8px;font:600 10px var(--disp);letter-spacing:.18em;color:#7dffb0;padding:7px 12px;border-radius:99px;background:#0a2a22;border:1px solid #1d5a45}
+.live i{width:7px;height:7px;border-radius:50%;background:#3df5a0;animation:pl 2s infinite}
+.live.bad{color:#ffb4bf;background:#2a0a12;border-color:#5a1d2a} .live.bad i{background:#ff5a6e}
+@keyframes pl{0%{box-shadow:0 0 0 0 rgba(61,245,160,.55)}70%{box-shadow:0 0 0 8px rgba(61,245,160,0)}100%{box-shadow:0 0 0 0 rgba(61,245,160,0)}}
+#stage{position:relative;min-height:0;overflow:hidden;background:radial-gradient(1100px 620px at 55% 60%,#101a4a 0%,#0a1032 45%,#060a1c 85%)}
+#c{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+#c.drag{cursor:grabbing}
+#labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.lb{position:absolute;transform:translate(-50%,-100%);white-space:nowrap;font:600 11px var(--disp);letter-spacing:.06em;padding:4px 9px;border-radius:99px;
+  background:rgba(8,13,32,.82);border:1px solid var(--c);color:var(--ink)}
+.lb s{text-decoration:none;color:var(--c);margin-left:6px}
+.ax{position:absolute;transform:translate(-50%,0);font:10px var(--mono);color:var(--ink3);white-space:nowrap}
+.rowlb{position:absolute;transform:translate(-100%,-50%);font:600 10px var(--disp);letter-spacing:.16em;white-space:nowrap;text-align:right}
+.rowlb small{display:block;font:400 9px var(--mono);letter-spacing:0;color:var(--ink3)}
+#kpis{position:absolute;left:14px;right:14px;top:12px;display:grid;grid-template-columns:repeat(4,1fr) .8fr;gap:10px;z-index:2}
+.k{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 13px;position:relative;overflow:hidden;min-width:0}
+.k::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--c)}
+.k .v{font:600 26px/1.05 var(--disp);color:var(--c);font-variant-numeric:tabular-nums;margin-top:3px;white-space:nowrap}
+.k .v small{font:400 11px var(--mono);color:var(--ink2);margin-left:5px}
+.k .s{font-size:10px;color:var(--ink3);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.k .s b{color:var(--ink2);font-weight:400}
+.today{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;margin-top:6px}
+.today div{font-size:9px;color:var(--ink3)} .today b{display:block;font:600 15px var(--disp)}
+#range{position:absolute;left:14px;top:118px;display:flex;align-items:center;gap:8px;z-index:2}
+#views{position:absolute;right:14px;top:118px;display:flex;gap:8px;z-index:2}
+#stats{position:absolute;right:14px;bottom:12px;width:330px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 13px;z-index:2}
+#stats table{width:100%;border-collapse:collapse;font-size:10.5px;margin-top:6px}
+#stats th{font:600 9px var(--disp);letter-spacing:.14em;color:var(--ink3);text-align:right;padding:3px}
+#stats td{text-align:right;padding:4px 3px;color:var(--ink);font-variant-numeric:tabular-nums}
+#stats th:first-child,#stats td:first-child{text-align:left}
+#stats td:first-child{font:600 10.5px var(--disp)}
+#stats td i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px}
+#stats .foot{font-size:9.5px;color:var(--ink3);margin-top:5px}
+#livep{position:absolute;left:14px;bottom:12px;width:300px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 13px;z-index:2}
+#livep .r{display:flex;justify-content:space-between;align-items:baseline;margin-top:4px;gap:8px}
+#livep .r b{font:600 20px var(--disp)}
+#lc{width:100%;height:46px;display:block;margin-top:6px}
+#msg{position:absolute;left:50%;top:52%;transform:translate(-50%,-50%);text-align:center;color:var(--ink2);z-index:2;display:none;
+  background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 22px;max-width:420px;line-height:1.7}
+#msg b{color:var(--ink);font:600 14px var(--disp);display:block;margin-bottom:4px}
+.hint{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);font-size:10px;color:var(--ink3);z-index:1;white-space:nowrap;pointer-events:none}
+#status{display:flex;align-items:center;gap:8px;padding:0 14px;background:var(--bg2);border-top:1px solid var(--line);font-size:10px;color:var(--ink3);white-space:nowrap;overflow:hidden}
+.chip{display:flex;align-items:center;gap:6px;padding:3px 9px;border-radius:99px;background:#0a1028;border:1px solid var(--line);color:var(--ink2)}
+.chip i{width:6px;height:6px;border-radius:50%;background:#3df5a0}
+.next{margin-left:auto;color:var(--ink2)}
+button:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+@media (max-width:1100px){#kpis{grid-template-columns:repeat(2,1fr)}#kpis .k:nth-child(5){display:none}#range,#views{top:208px}#stats{display:none}.hint{display:none}}
+@media (max-width:700px){#views{display:none}#livep{width:auto;right:14px}h1 span{display:none}}
+@media (prefers-reduced-motion:reduce){.live i{animation:none}}
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <a class="back" id="backBtn" href="/" aria-label="Back" title="Back">&#8592;</a>
+    <h1>NETSENTINEL <span>/ 3D Dashboard</span></h1>
+    <div class="sp"></div>
+    <div class="clock" id="clock">--:--:--</div>
+    <div class="live" id="livebadge"><i></i><span id="livetxt">LIVE</span></div>
+  </header>
+  <section id="stage">
+    <canvas id="c" aria-label="3D chart of speed test history: download, upload, ping and DNS"></canvas>
+    <div id="labels"></div>
+    <div id="kpis"></div>
+    <div id="range"><div class="seg" id="segRange" role="group" aria-label="Time range">
+      <button data-r="today">Today</button><button data-r="week">This Week</button><button data-r="month">This Month</button><button data-r="all">All Time</button></div></div>
+    <div id="views" role="group" aria-label="View">
+      <button class="tool on" data-v="persp">3D</button><button class="tool" data-v="front">FRONT</button><button class="tool" data-v="top">TOP</button><button class="tool" id="spin">AUTO-ROTATE</button>
+    </div>
+    <div id="msg"></div>
+    <div id="livep"><div class="cap">Live traffic</div>
+      <div class="r"><span style="color:var(--c-dl)" id="rxw">&#9679; RX <b id="rx">&mdash;</b> Mbps</span><span style="color:var(--c-ul)" id="txw">&#9679; TX <b id="tx">&mdash;</b> Mbps</span></div>
+      <canvas id="lc" width="560" height="92"></canvas></div>
+    <div id="stats"><div class="cap" id="stcap">Statistics</div><table id="st"></table><div class="foot" id="stfoot"></div></div>
+    <div class="hint">drag to orbit &middot; scroll to zoom &middot; hover a wall for the value at that moment</div>
+  </section>
+  <footer id="status">
+    <span class="chip"><i></i>web</span><span id="bld"></span><span id="upd"></span>
+    <span class="next" id="next"></span>
+  </footer>
+</div>
+<script src="/vendor/three.min.js"></script>
+<script>
+(function(){
+"use strict";
+var $=function(id){return document.getElementById(id);};
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function f1(v){return (v==null||isNaN(v))?'—':(+v).toFixed(1);}
+var SER=[
+  {k:'download',name:'DOWNLOAD',short:'Download',unit:'Mbps',col:'#2bff5c'},
+  {k:'upload',name:'UPLOAD',short:'Upload',unit:'Mbps',col:'#ff2d55'},
+  {k:'ping',name:'PING',short:'Ping',unit:'ms',col:'#19c3ff'},
+  {k:'dns',name:'DNS',short:'DNS',unit:'ms',col:'#ffb300'}];
+var RANGE='week';
+try{var sv=localStorage.getItem('nm_dash3d_range');if(sv&&/^(today|week|month|all)$/.test(sv))RANGE=sv;}catch(e){}
+var HIST=null,TODAY=null,LIVE=null;
+
+/* ── helpers ── */
+function tparse(s){var t=Date.parse(s);return isNaN(t)?null:t/1000;}
+function clean(a){return (a||[]).map(function(v){return (typeof v==='number'&&isFinite(v)&&v>=0)?v:null;});}
+function stats(a){var v=a.filter(function(x){return x!=null;});if(!v.length)return null;var m=v.reduce(function(p,q){return p+q;},0)/v.length;
+  return {avg:m,max:Math.max.apply(null,v),min:Math.min.apply(null,v),sd:Math.sqrt(v.reduce(function(p,q){return p+(q-m)*(q-m);},0)/v.length),n:v.length};}
+function niceMax(m){if(!(m>0))return 1;var p=Math.pow(10,Math.floor(Math.log10(m))),k=m/p,st=[1,1.2,1.5,2,2.5,3,4,5,6,8,10];for(var i=0;i<st.length;i++){if(k<=st[i])return st[i]*p;}return 10*p;}
+function lastOf(a){for(var i=a.length-1;i>=0;i--){if(a[i]!=null)return a[i];}return null;}
+function hexCol(c){return new THREE.Color(c);}
+
+/* colours follow the app's colour theme when the server sends it */
+function applyColours(c){
+  if(!c)return;
+  SER[0].col=c.download||SER[0].col;SER[1].col=c.upload||SER[1].col;SER[2].col=c.ping||SER[2].col;SER[3].col=c.dns||SER[3].col;
+  document.documentElement.style.setProperty('--c-dl',SER[0].col);document.documentElement.style.setProperty('--c-ul',SER[1].col);
+}
+document.documentElement.style.setProperty('--c-dl',SER[0].col);document.documentElement.style.setProperty('--c-ul',SER[1].col);
+
+/* ── 3D scene ── */
+var cv=$('c'),stage=$('stage');
+var renderer=new THREE.WebGLRenderer({canvas:cv,antialias:true,alpha:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5));
+var scene=new THREE.Scene();scene.fog=new THREE.FogExp2(0x070c26,0.016);
+var camera=new THREE.PerspectiveCamera(40,1,0.1,400);
+function size(){var w=stage.clientWidth,h=stage.clientHeight;renderer.setSize(w,h,false);camera.aspect=w/Math.max(1,h);camera.updateProjectionMatrix();dirty=true;}
+var dirty=true;
+window.addEventListener('resize',size);
+scene.add(new THREE.HemisphereLight(0x9fb4ff,0x0a0f2a,0.7));
+var key=new THREE.DirectionalLight(0xbfe0ff,0.9);key.position.set(-8,14,10);scene.add(key);
+var LEN=26,HGT=5.2,ZS=[-6.3,-2.1,2.1,6.3];
+var sd=5;function R(){sd=(sd*1664525+1013904223)>>>0;return sd/4294967296;}
+
+/* metal plate with an engraved grid, painted once */
+var ENV=null;
+(function(){
+  try{
+    var W=1024,H=640,c=document.createElement('canvas');c.width=W;c.height=H;var x=c.getContext('2d');
+    var g=x.createLinearGradient(0,0,W,H);g.addColorStop(0,'#1c43b0');g.addColorStop(0.5,'#10297a');g.addColorStop(1,'#0a1c58');x.fillStyle=g;x.fillRect(0,0,W,H);
+    for(var i=0;i<500;i++){var y=R()*H;x.strokeStyle=R()<0.5?'rgba(255,255,255,'+(0.015+R()*0.04)+')':'rgba(0,0,20,'+(0.03+R()*0.06)+')';x.lineWidth=0.6+R();x.beginPath();x.moveTo(0,y);x.lineTo(W,y+R()*6-3);x.stroke();}
+    for(var j=0;j<=8;j++){var py=j/8*H;x.strokeStyle='rgba(0,4,24,.45)';x.lineWidth=3;x.beginPath();x.moveTo(0,py);x.lineTo(W,py);x.stroke();x.strokeStyle='rgba(150,205,255,.22)';x.lineWidth=1;x.beginPath();x.moveTo(0,py+2);x.lineTo(W,py+2);x.stroke();}
+    var vg=x.createRadialGradient(W/2,H/2,0,W/2,H/2,W*0.62);vg.addColorStop(0,'rgba(0,0,0,0)');vg.addColorStop(1,'rgba(2,4,16,.75)');x.fillStyle=vg;x.fillRect(0,0,W,H);
+    var tex=new THREE.CanvasTexture(c);tex.anisotropy=Math.min(8,renderer.capabilities.getMaxAnisotropy());
+    var e=document.createElement('canvas');e.width=256;e.height=128;var ex=e.getContext('2d');var eg=ex.createLinearGradient(0,0,0,128);
+    eg.addColorStop(0,'#c4dcff');eg.addColorStop(0.35,'#4f7fe6');eg.addColorStop(0.55,'#14286c');eg.addColorStop(1,'#03061a');ex.fillStyle=eg;ex.fillRect(0,0,256,128);
+    [[50,24,26,'rgba(255,255,255,.9)'],[170,20,18,'rgba(190,240,255,.85)'],[220,36,26,'rgba(255,120,220,.5)']].forEach(function(b){var bg=ex.createRadialGradient(b[0],b[1],0,b[0],b[1],b[2]);bg.addColorStop(0,b[3]);bg.addColorStop(1,'rgba(0,0,0,0)');ex.fillStyle=bg;ex.fillRect(0,0,256,128);});
+    var et=new THREE.CanvasTexture(e);et.mapping=THREE.EquirectangularReflectionMapping;
+    var pm=new THREE.PMREMGenerator(renderer);ENV=pm.fromEquirectangular(et).texture;pm.dispose();et.dispose();
+    var side=new THREE.MeshStandardMaterial({color:0x0a1850,metalness:0.9,roughness:0.4,envMap:ENV});
+    var top=new THREE.MeshStandardMaterial({map:tex,metalness:0.9,roughness:0.36,envMap:ENV,envMapIntensity:1.2});
+    var plate=new THREE.Mesh(new THREE.BoxGeometry(LEN+4,0.3,17.5),[side,side,top,side,side,side]);plate.position.y=-0.15;scene.add(plate);
+  }catch(err){
+    var flat=new THREE.Mesh(new THREE.BoxGeometry(LEN+4,0.3,17.5),new THREE.MeshBasicMaterial({color:0x0c1f66}));flat.position.y=-0.15;scene.add(flat);
+  }
+})();
+(function(){var n=600,p=new Float32Array(n*3);for(var i=0;i<n;i++){var r=80+R()*90,t=R()*6.283,u=Math.acos(2*R()-1);p[i*3]=r*Math.sin(u)*Math.cos(t);p[i*3+1]=Math.abs(r*Math.cos(u));p[i*3+2]=r*Math.sin(u)*Math.sin(t);}
+  var g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(p,3));scene.add(new THREE.Points(g,new THREE.PointsMaterial({color:0x9fb4ff,size:1,sizeAttenuation:false,transparent:true,opacity:0.6,fog:false})));})();
+var GT=(function(){var s=64,c=document.createElement('canvas');c.width=c.height=s;var x=c.getContext('2d'),g=x.createRadialGradient(32,32,0,32,32,32);
+  g.addColorStop(0,'rgba(255,255,255,1)');g.addColorStop(0.25,'rgba(255,255,255,.4)');g.addColorStop(1,'rgba(255,255,255,0)');x.fillStyle=g;x.fillRect(0,0,s,s);return new THREE.CanvasTexture(c);})();
+/* the 'now' pane at the right-hand edge */
+(function(){var pane=new THREE.Mesh(new THREE.PlaneGeometry(17,HGT+0.6),new THREE.MeshBasicMaterial({color:0x5ef0ff,transparent:true,opacity:0.05,side:THREE.DoubleSide,depthWrite:false}));
+  pane.rotation.y=Math.PI/2;pane.position.set(LEN/2,(HGT+0.6)/2,0);scene.add(pane);
+  var edge=new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(17,HGT+0.6)),new THREE.LineBasicMaterial({color:0x5ef0ff,transparent:true,opacity:0.35}));
+  edge.rotation.y=Math.PI/2;edge.position.set(LEN/2,(HGT+0.6)/2,0);scene.add(edge);})();
+
+/* everything built from data lives in one group, rebuilt when the data changes */
+var dataGroup=new THREE.Group();scene.add(dataGroup);
+var WALLS=[],MARKERS=[],LABELS=[],T0=0,T1=1;
+function disposeGroup(){
+  dataGroup.traverse(function(o){if(o.geometry)o.geometry.dispose();if(o.material){(Array.isArray(o.material)?o.material:[o.material]).forEach(function(m){m.dispose();});}});
+  while(dataGroup.children.length)dataGroup.remove(dataGroup.children[0]);
+  LABELS.forEach(function(l){l.el.remove();});LABELS=[];WALLS=[];MARKERS=[];
+}
+function X(t){return -LEN/2+(t-T0)/Math.max(1,T1-T0)*LEN;}
+function ticks(){
+  var span=T1-T0,out=[],d=new Date(T0*1000),step,fmt;
+  if(span<=36*3600){step=3*3600;d.setMinutes(0,0,0);d.setHours(Math.ceil(d.getHours()/3)*3);fmt=function(x){return String(x.getHours()).padStart(2,'0')+':00';};}
+  else if(span<=9*86400){step=86400;d.setHours(0,0,0,0);d.setDate(d.getDate()+1);fmt=function(x){return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][x.getDay()]+' '+x.getDate();};}
+  else if(span<=62*86400){step=7*86400;d.setHours(0,0,0,0);d.setDate(d.getDate()+(8-d.getDay())%7);fmt=function(x){return x.getDate()+' '+['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][x.getMonth()];};}
+  else{d.setHours(0,0,0,0);d.setDate(1);d.setMonth(d.getMonth()+1);fmt=function(x){return ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][x.getMonth()]+' '+String(x.getFullYear()).slice(2);};
+    var mon=[];while(d.getTime()/1000<T1&&mon.length<40){mon.push(d.getTime()/1000);d.setMonth(d.getMonth()+1);}
+    var every=Math.max(1,Math.ceil(mon.length/10));mon.forEach(function(t,i){if(i%every===0)out.push([t,fmt(new Date(t*1000))]);});return out;}
+  var t=d.getTime()/1000;while(t<T1&&out.length<40){out.push([t,fmt(new Date(t*1000))]);t+=step;}
+  if(step===86400&&out.length>8){}   // 9 days at most
+  return out;
+}
+function addLabel(cls,html,p,colr){var el=document.createElement('div');el.className=cls;el.innerHTML=html;if(colr)el.style.setProperty('--c',colr);$('labels').appendChild(el);LABELS.push({el:el,p:p});return el;}
+function build(){
+  disposeGroup();
+  var H=HIST;if(!H)return;
+  var ts=(H.timestamps||[]).map(tparse),dts=(H.dns_ts||[]).map(tparse);
+  var series={download:clean(H.download),upload:clean(H.upload),ping:clean(H.ping),dns:clean(H.dns)};
+  var dnsT=(dts.length===series.dns.length&&dts.length)?dts:null;
+  var allT=ts.filter(function(t){return t!=null;}).concat(dnsT?dnsT.filter(function(t){return t!=null;}):[]);
+  var nowS=(LIVE&&LIVE.t)||Date.now()/1000;
+  var spans={today:86400,week:7*86400,month:30*86400};
+  T1=nowS;T0=spans[RANGE]?nowS-spans[RANGE]:(allT.length?Math.min.apply(null,allT):nowS-86400);
+  if(T1-T0<3600)T0=T1-3600;
+  var any=false;
+  SER.forEach(function(s,si){
+    var vals=series[s.k],tt=(s.k==='dns')?(dnsT||null):ts;
+    var pts=[];
+    for(var i=0;i<vals.length;i++){
+      var t=tt?tt[i]:(vals.length>1?T0+(T1-T0)*i/(vals.length-1):T1);
+      if(vals[i]==null||t==null||t<T0-60)continue;
+      pts.push({t:t,v:vals[i]});
+    }
+    var st=stats(pts.map(function(p){return p.v;}));
+    /* long ranges: average into equal time slots so the trend reads instead of a barcode */
+    if(pts.length>400){var NB=320,bw=(T1-T0)/NB,bk={};pts.forEach(function(p){var b=Math.floor((p.t-T0)/bw);(bk[b]=bk[b]||[]).push(p);});
+      pts=Object.keys(bk).map(Number).sort(function(p,q){return p-q;}).map(function(b){var a=bk[b],n=a.length;
+        return {t:a.reduce(function(x,y){return x+y.t;},0)/n,v:a.reduce(function(x,y){return x+y.v;},0)/n,n:n};});}
+    var vv=pts.map(function(p){return p.v;});
+    /* scale to the 98th percentile so normal results fill the wall; rare spikes are clipped (hover shows the real value) */
+    var srt=vv.slice().sort(function(p,q){return p-q;}),p98=srt.length?srt[Math.min(srt.length-1,Math.floor(srt.length*0.98))]:1;
+    var mx=niceMax(Math.max(p98*1.1,st?st.avg*1.5:1)),over=vv.filter(function(v){return v>mx;}).length,z=ZS[si],col=hexCol(s.col);
+    WALLS.push({s:s,pts:pts,max:mx,z:z});
+    addLabel('rowlb','<span style="color:'+esc(s.col)+'">'+s.name+'</span><small>0 – '+mx+' '+s.unit+(over?' · '+over+' above':'')+(st?'<br>- - avg '+f1(st.avg):'')+'</small>',new THREE.Vector3(-LEN/2-1.0,HGT*0.5,z));
+    dataGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-LEN/2,0.02,z),new THREE.Vector3(LEN/2,0.02,z)]),new THREE.LineBasicMaterial({color:col,transparent:true,opacity:0.35})));
+    if(!pts.length)return;
+    any=true;
+    var Y=function(v){return Math.min(1,v/mx)*HGT;};
+    /* break the line where no tests ran (more than 3x the usual spacing) instead of drawing across the gap */
+    var gaps=[];for(var gi=1;gi<pts.length;gi++)gaps.push(pts[gi].t-pts[gi-1].t);
+    var gs=gaps.slice().sort(function(p,q){return p-q;}),med=gs.length?gs[Math.floor(gs.length/2)]:3600,gapT=Math.max(med*3,1200);
+    var runs=[[]];pts.forEach(function(p,i){if(i&&p.t-pts[i-1].t>gapT)runs.push([]);runs[runs.length-1].push(new THREE.Vector3(X(p.t),Y(p.v),z));});
+    var dens=pts.length/LEN,rad=dens>25?0.028:dens>10?0.04:0.055;
+    var lineM=new THREE.MeshBasicMaterial({color:col}),haloM=new THREE.MeshBasicMaterial({color:col,transparent:true,opacity:0.16,depthWrite:false,blending:THREE.AdditiveBlending});
+    var wallM=new THREE.MeshBasicMaterial({vertexColors:true,transparent:true,opacity:0.36,side:THREE.DoubleSide,depthWrite:false,blending:THREE.AdditiveBlending});
+    runs.forEach(function(vp){
+      if(vp.length===1)vp=[vp[0].clone().add(new THREE.Vector3(-0.05,0,0)),vp[0].clone().add(new THREE.Vector3(0.05,0,0))];
+      var pos=[],cl=[],idx=[];   /* filled wall: bright at the line, fading to the plate */
+      vp.forEach(function(p,i){pos.push(p.x,p.y,z,p.x,0.01,z);cl.push(col.r,col.g,col.b,col.r*0.1,col.g*0.1,col.b*0.1);if(i){var q=(i-1)*2;idx.push(q,q+1,q+2,q+1,q+3,q+2);}});
+      var g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('color',new THREE.Float32BufferAttribute(cl,3));g.setIndex(idx);
+      dataGroup.add(new THREE.Mesh(g,wallM));
+      /* straight segments between tests (a smoothed curve would invent values between them) */
+      var path=new THREE.CurvePath();for(var k=1;k<vp.length;k++)path.add(new THREE.LineCurve3(vp[k-1],vp[k]));
+      var segs=Math.min(4000,(vp.length-1)*2);
+      if(pts.length<=1500){
+        dataGroup.add(new THREE.Mesh(new THREE.TubeGeometry(path,segs,rad,5,false),lineM));
+        dataGroup.add(new THREE.Mesh(new THREE.TubeGeometry(path,segs,rad*2.6,5,false),haloM));
+      }else dataGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(vp),new THREE.LineBasicMaterial({color:col})));
+    });
+    /* dashed average line along each wall */
+    if(st){var al=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-LEN/2,Y(st.avg),z),new THREE.Vector3(LEN/2,Y(st.avg),z)]),
+      new THREE.LineDashedMaterial({color:col,dashSize:0.25,gapSize:0.22,transparent:true,opacity:0.55}));al.computeLineDistances();dataGroup.add(al);
+}
+    var vp=runs.reduce(function(p,q){return p.concat(q);},[]);
+    if(vp.length<=200){       /* a small dot for every test while there are not too many */
+      var dot=new THREE.InstancedMesh(new THREE.SphereGeometry(rad*1.7,8,6),lineM,vp.length),m4=new THREE.Matrix4();
+      vp.forEach(function(p,i){m4.makeTranslation(p.x,p.y,p.z);dot.setMatrixAt(i,m4);});dataGroup.add(dot);
+    }
+    var last=vp[vp.length-1],mk=new THREE.Sprite(new THREE.SpriteMaterial({map:GT,color:col,transparent:true,blending:THREE.AdditiveBlending,depthWrite:false}));
+    mk.position.copy(last);mk.scale.set(1.4,1.4,1);dataGroup.add(mk);MARKERS.push(mk);
+    addLabel('lb',f1(pts[pts.length-1].v)+'<s>'+s.unit+'</s>',last.clone().add(new THREE.Vector3(0,0.55,0)),s.col);
+  });
+  ticks().forEach(function(tk){
+    var x=X(tk[0]);if(x<-LEN/2+0.3||x>LEN/2-0.3)return;
+    dataGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(x,0.02,-8.2),new THREE.Vector3(x,0.02,8.2)]),new THREE.LineBasicMaterial({color:0x8fb4ff,transparent:true,opacity:0.18})));
+    addLabel('ax',esc(tk[1]),new THREE.Vector3(x,0.05,8.9));
+  });
+  var m=$('msg');
+  if(!any){m.style.display='block';m.innerHTML='<b>No tests in this period</b>Pick a longer range, or press RUN on the main window to run a speed test now.';}
+  else m.style.display='none';
+  dirty=true;
+}
+
+/* ── panels ── */
+function paintPanels(){
+  var H=HIST;if(!H)return;
+  var series={download:clean(H.download),upload:clean(H.upload),ping:clean(H.ping),dns:clean(H.dns)};
+  var rl={today:'today',week:'this week',month:'this month',all:'all time'}[RANGE];
+  $('kpis').innerHTML=SER.map(function(s){var a=series[s.k],st=stats(a),lv=lastOf(a);
+    return '<div class="k" style="--c:'+esc(s.col)+'"><div class="cap">'+s.name+'</div><div class="v">'+f1(lv)+'<small>'+s.unit+'</small></div>'
+      +'<div class="s">'+(st?'avg <b>'+f1(st.avg)+'</b> &middot; max <b>'+f1(st.max)+'</b> &middot; '+rl:'no tests '+rl)+'</div></div>';}).join('')
+    +todayCard();
+  $('stcap').textContent='Statistics · '+rl;
+  $('st').innerHTML='<tr><th></th><th>AVG</th><th>MAX</th><th>MIN</th><th style="text-transform:none">&sigma;</th></tr>'+SER.map(function(s){var st=stats(series[s.k]);
+    return '<tr><td><i style="background:'+esc(s.col)+'"></i>'+s.short+'</td><td>'+(st?f1(st.avg):'—')+'</td><td>'+(st?f1(st.max):'—')+'</td><td>'+(st?f1(st.min):'—')+'</td><td>'+(st?f1(st.sd):'—')+'</td></tr>';}).join('');
+  var n=(series.download.filter(function(v){return v!=null;})).length;
+  $('stfoot').textContent=n+' speed tests in this view'+((H.timestamps||[]).length>=1200?' (long histories are thinned to 1,200 points)':'');
+}
+function todayCard(){
+  var T=TODAY,tests='—',dnsn='—',mx='—',jit='—';
+  if(T){var d=clean(T.download),p=clean(T.ping).filter(function(v){return v!=null&&v>0;});
+    tests=d.filter(function(v){return v!=null;}).length;dnsn=clean(T.dns).filter(function(v){return v!=null;}).length;
+    var dm=d.filter(function(v){return v!=null&&v>0;});mx=dm.length?Math.round(Math.max.apply(null,dm)):'—';
+    if(p.length>1){var s=0;for(var i=0;i<p.length-1;i++)s+=Math.abs(p[i+1]-p[i]);jit=(s/p.length).toFixed(1)+'ms';}}
+  return '<div class="k" style="--c:#5ef0ff"><div class="cap">Today</div><div class="today"><div>Tests<b style="color:#5ef0ff">'+tests+'</b></div><div>DNS<b style="color:'+esc(SER[3].col)+'">'+dnsn+'</b></div>'
+    +'<div>Max DL<b style="color:'+esc(SER[0].col)+'">'+mx+'</b></div><div>Jitter<b style="color:#ffd27a">'+jit+'</b></div></div></div>';
+}
+
+/* ── data ── */
+var lastSig='';
+function loadHistory(force){
+  fetch('/api/history?range='+RANGE,{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    if(!d||d.ok===false)throw new Error((d&&d.error)||'no data');
+    var sig=JSON.stringify([RANGE,(d.timestamps||[]).length,(d.timestamps||[]).slice(-1),(d.dns||[]).length,(d.dns_ts||[]).slice(-1)]);
+    HIST=d;paintPanels();
+    if(force||sig!==lastSig){lastSig=sig;build();}
+    $('upd').textContent='updated '+new Date().toLocaleTimeString();
+  }).catch(function(e){$('msg').style.display='block';$('msg').innerHTML='<b>Cannot read the speed history</b>'+esc(e.message);});
+  if(RANGE!=='today'){fetch('/api/history?range=today',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){TODAY=d;paintPanels();}).catch(function(){});}
+  else setTimeout(function(){TODAY=HIST;paintPanels();},300);
+}
+var RX=[],TX=[],prev=null;
+function loadLive(){
+  fetch('/api/dash_live',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    if(!LIVE)applyColours(d.colors);
+    LIVE=d;$('livebadge').className='live';$('livetxt').textContent=d.testing?'TESTING':'LIVE';
+    if(d.build)$('bld').textContent=d.build;
+    if(prev&&d.t>prev.t&&d.rx!=null){var dt=d.t-prev.t;RX.push(Math.max(0,(d.rx-prev.rx)*8/dt/1e6));TX.push(Math.max(0,(d.tx-prev.tx)*8/dt/1e6));
+      if(RX.length>90){RX.shift();TX.shift();}$('rx').textContent=f1(RX[RX.length-1]);$('tx').textContent=f1(TX[TX.length-1]);drawLive();}
+    prev=d;
+    if(d.interval_min&&d.last_ts){var lt=tparse(d.last_ts),rem=lt?Math.max(0,d.interval_min*60-(d.t-lt)):null;
+      var ago=lt?Math.round((d.t-lt)/60):0;$('next').textContent=rem==null?'':(rem>0?'Next test in '+Math.floor(rem/60)+'m '+String(Math.floor(rem%60)).padStart(2,'0')+'s':'Test due · last one '+ago+' min ago');}
+  }).catch(function(){$('livebadge').className='live bad';$('livetxt').textContent='OFFLINE';});
+}
+var lc=$('lc'),lx=lc.getContext('2d');
+function drawLive(){
+  lx.clearRect(0,0,560,92);var mx=Math.max(1,Math.max.apply(null,RX.concat(TX)))*1.15;
+  [[RX,SER[0].col],[TX,SER[1].col]].forEach(function(pair){var a=pair[0],c=pair[1];if(a.length<2)return;lx.beginPath();
+    a.forEach(function(v,i){var x=i/89*560,y=88-v/mx*84;i?lx.lineTo(x,y):lx.moveTo(x,y);});lx.strokeStyle=c;lx.lineWidth=2;lx.stroke();
+    lx.lineTo((a.length-1)/89*560,92);lx.lineTo(0,92);lx.closePath();lx.globalAlpha=0.14;lx.fillStyle=c;lx.fill();lx.globalAlpha=1;});
+}
+
+/* ── controls ── */
+function segs(){[].forEach.call($('segRange').children,function(b){b.classList.toggle('on',b.getAttribute('data-r')===RANGE);});}
+$('segRange').addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;RANGE=b.getAttribute('data-r');try{localStorage.setItem('nm_dash3d_range',RANGE);}catch(_e){}segs();loadHistory(true);});
+var cam={th:-0.2,ph:1.02,r:31,tt:-0.2,tp:1.02,tr:31,auto:false};
+var VIEWS={persp:[-0.2,1.02,31],front:[0,1.45,30],top:[0,0.12,36]};
+document.querySelectorAll('#views [data-v]').forEach(function(b){b.addEventListener('click',function(){document.querySelectorAll('#views [data-v]').forEach(function(x){x.classList.remove('on');});
+  b.classList.add('on');var v=VIEWS[b.getAttribute('data-v')];cam.tt=v[0];cam.tp=v[1];cam.tr=v[2];});});
+$('spin').addEventListener('click',function(){cam.auto=!cam.auto;this.classList.toggle('on',cam.auto);});
+var drag=null,mouse={x:-9,y:-9,in:false};
+cv.addEventListener('pointerdown',function(e){drag={x:e.clientX,y:e.clientY};cv.classList.add('drag');try{cv.setPointerCapture(e.pointerId);}catch(_e){}});
+cv.addEventListener('pointermove',function(e){var r=cv.getBoundingClientRect();mouse.x=e.clientX-r.left;mouse.y=e.clientY-r.top;mouse.in=true;dirty=true;
+  if(drag){cam.tt-=(e.clientX-drag.x)*0.006;cam.tp=Math.max(0.15,Math.min(1.5,cam.tp-(e.clientY-drag.y)*0.005));drag.x=e.clientX;drag.y=e.clientY;}});
+cv.addEventListener('pointerup',function(){drag=null;cv.classList.remove('drag');});
+cv.addEventListener('pointerleave',function(){mouse.in=false;dirty=true;});
+cv.addEventListener('wheel',function(e){e.preventDefault();cam.tr=Math.max(18,Math.min(60,cam.tr*(1+e.deltaY*0.001)));},{passive:false});
+$('backBtn').addEventListener('click',function(e){try{if(document.referrer&&new URL(document.referrer).host===location.host&&history.length>1){e.preventDefault();history.back();}}catch(_e){}});
+
+/* hover: find the wall under the pointer and the test nearest to it in time */
+var tip=document.createElement('div');tip.className='lb';tip.style.display='none';$('labels').appendChild(tip);
+var ray=new THREE.Raycaster(),v2=new THREE.Vector2(),hit=new THREE.Vector3(),plane=new THREE.Plane(new THREE.Vector3(0,0,1),0),tmp=new THREE.Vector3();
+function hover(W,H){
+  if(!mouse.in||drag||!WALLS.length){tip.style.display='none';cv.style.cursor=drag?'grabbing':'grab';return;}
+  v2.set(mouse.x/W*2-1,-(mouse.y/H)*2+1);ray.setFromCamera(v2,camera);
+  var best=null;
+  WALLS.forEach(function(w){if(!w.pts.length)return;plane.constant=-w.z;if(!ray.ray.intersectPlane(plane,hit))return;
+    if(hit.x<-LEN/2||hit.x>LEN/2||hit.y<-0.2||hit.y>HGT+0.6)return;
+    var t=T0+(hit.x+LEN/2)/LEN*(T1-T0),bi=0,bd=Infinity;
+    for(var i=0;i<w.pts.length;i++){var dd=Math.abs(w.pts[i].t-t);if(dd<bd){bd=dd;bi=i;}}
+    var p=w.pts[bi],y=Math.min(1,p.v/w.max)*HGT,dist=hit.distanceTo(camera.position);
+    if(Math.abs(hit.y-y)<1.6&&(!best||dist<best.dist))best={w:w,p:p,y:y,dist:dist};});
+  if(!best){tip.style.display='none';cv.style.cursor='grab';return;}
+  var dtx=new Date(best.p.t*1000);
+  tip.style.display='';tip.style.setProperty('--c',best.w.s.col);
+  tip.innerHTML=best.w.s.name+' &nbsp;'+f1(best.p.v)+'<s>'+best.w.s.unit+'</s>'+(best.p.n>1?' <s style="color:#8b99c4">avg of '+best.p.n+'</s>':'')+' <s style="color:#8b99c4">'+dtx.toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short'})+' '+dtx.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})+'</s>';
+  tmp.set(X(best.p.t),best.y+0.4,best.w.z).project(camera);tip.style.left=((tmp.x*0.5+0.5)*W)+'px';tip.style.top=((-tmp.y*0.5+0.5)*H)+'px';cv.style.cursor='crosshair';
+}
+
+/* ── loop: at most 30 frames a second, nothing while the tab is hidden ── */
+var lastF=0,lastT=0;
+function frame(now){
+  requestAnimationFrame(frame);
+  if(document.hidden||now-lastF<33)return;
+  var dt=lastT?Math.min(0.05,(now-lastT)/1000):0.033;lastT=now;lastF=now;
+  if(cam.auto)cam.tt+=dt*0.12;
+  var moving=Math.abs(cam.tt-cam.th)+Math.abs(cam.tp-cam.ph)+Math.abs(cam.tr-cam.r)>0.0005;
+  cam.th+=(cam.tt-cam.th)*0.12;cam.ph+=(cam.tp-cam.ph)*0.12;cam.r+=(cam.tr-cam.r)*0.12;
+  var rr=cam.r*(camera.aspect<1.4?Math.min(2.6,1.4/camera.aspect):1);
+  camera.position.set(rr*Math.sin(cam.ph)*Math.sin(cam.th),rr*Math.cos(cam.ph)+1,rr*Math.sin(cam.ph)*Math.cos(cam.th));
+  camera.lookAt(0.8,1.0,-1.2);
+  MARKERS.forEach(function(m,i){var k=1.2+Math.sin(now/400+i)*0.25;m.scale.set(k,k,1);});
+  var W=cv.clientWidth,H=cv.clientHeight;
+  if(moving||dirty||MARKERS.length){
+    LABELS.forEach(function(o){tmp.copy(o.p).project(camera);var vis=tmp.z<1;o.el.style.display=vis?'':'none';if(vis){o.el.style.left=((tmp.x*0.5+0.5)*W)+'px';o.el.style.top=((-tmp.y*0.5+0.5)*H)+'px';}});
+    hover(W,H);
+    renderer.render(scene,camera);dirty=false;
+  }
+}
+size();segs();loadLive();loadHistory(true);
+setInterval(loadLive,1000);
+setInterval(function(){if(!document.hidden)loadHistory(false);},30000);
+setInterval(function(){$('clock').textContent=new Date().toTimeString().slice(0,8);},1000);
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
+'''
+        return _html.encode('utf-8')
 
     def _build_talkers_html(self):
         # >>>ASSET:talkers.html  — edit web/talkers.html, then run:
@@ -57171,6 +57718,11 @@ document.addEventListener('visibilitychange',function(){if(!document.hidden){pol
                     elif path == '/talkers':
                         self._send(200, 'text/html; charset=utf-8',
                                    server_self._build_talkers_html())
+                    elif path == '/dashboard3d':
+                        self._send(200, 'text/html; charset=utf-8',
+                                   server_self._build_dash3d_html())
+                    elif path == '/api/dash_live':
+                        self._json(200, server_self._dash_live())
                     elif path == '/sonar.mp3':
                         import base64 as _b64s
                         self._send(200, 'audio/mpeg',
@@ -59082,6 +59634,12 @@ class ModernWindow:
                   relief='flat', bd=0, font=(disp, 8, 'bold'), padx=12, cursor='hand2',
                   highlightthickness=1, highlightbackground=self.SPIN,
                   command=self._open_cube).pack(side='left', padx=(8, 0), pady=11, ipady=3)
+        # 3D: the speed history as a 3D web page (/dashboard3d) in the browser.
+        tk.Button(top, text='\u2b21 3D', bg=self.WELL, fg='#5ef0ff',
+                  activebackground=self.SEL, activeforeground=self.ACC,
+                  relief='flat', bd=0, font=(disp, 8, 'bold'), padx=12, cursor='hand2',
+                  highlightthickness=1, highlightbackground=self.SPIN,
+                  command=self._open_dash3d).pack(side='left', padx=(8, 0), pady=11, ipady=3)
         tk.Frame(top, bg=self.PANEL2).pack(side='left', fill='x', expand=True)
         self._live_var = tk.StringVar(value='LIVE')
         self._live_lbl = tk.Label(top, textvariable=self._live_var,
@@ -59092,6 +59650,33 @@ class ModernWindow:
         tk.Label(top, textvariable=self._clock_var, bg=self.PANEL2,
                  fg=self.TICK, font=(_NM_MONO, 10)).pack(side='right', padx=4)
         tk.Frame(r, bg=self.SPIN, height=1).pack(fill='x')
+
+    def _open_dash3d(self):
+        """Open /dashboard3d (speed history in 3D) in the browser."""
+        from tkinter import messagebox
+        mon = getattr(self, '_monitor', None)
+        port = 8765
+        try:
+            port = int(mon and mon.config.get('web_port', 8765) or 8765)
+        except Exception:
+            _exc_debug('_open_dash3d')
+        url = '%s://localhost:%d/dashboard3d' % (_nm_web_scheme(mon), port)
+        import socket as _sk
+        try:
+            _s = _sk.create_connection(('127.0.0.1', port), timeout=1.5)
+            _s.close()
+        except Exception:
+            messagebox.showerror(
+                '3D dashboard unavailable',
+                'Nothing is listening on port %d.\n\nThe built-in web server starts '
+                'with the main window - make sure the app is fully started, or check '
+                'the web port in Settings.' % port)
+            return
+        if not _nm_open_path(url):
+            messagebox.showerror(
+                'Could not open a browser',
+                'The 3D dashboard is running at:\n\n    %s\n\n'
+                'Copy that address into your browser.' % url)
 
     def _open_cube(self):
         """Open the cube (or bring it forward if it is already open)."""

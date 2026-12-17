@@ -176,6 +176,9 @@ Section "Vanguard Flow NetSentinel (monitor app)" SecMain
     ; installed (librespeed-cli, speedtest-cli or Ookla) at runtime.
     File /nonfatal "LICENSE.txt"
     File /nonfatal "README.txt"
+    ; Creates/removes the start-at-logon task and ticks "Run as administrator"
+    ; on the shortcuts (used by SecAutostart, SecShortcuts and the uninstaller).
+    File "nm_autostart.ps1"
     ; Push Agent's payload — always installed alongside the main app (not
     ; optional like the remote client below), since Push Agent looks for
     ; these right next to itself with no separate install step of their
@@ -188,6 +191,24 @@ Section "Vanguard Flow NetSentinel (monitor app)" SecMain
     ; failing silently if one is missing at deploy time.
     File /nonfatal "dist\SpeedtestAgent.exe"
     File /nonfatal "speedtest_agent.py"
+SectionEnd
+
+; ── Start with Windows, as administrator ───────────────────
+; A scheduled task with "Run with highest privileges" at logon: a Run-key or
+; Startup-folder entry cannot start an elevated app without a UAC prompt.
+; The task starts the installed exe itself, never a copy. See nm_autostart.ps1.
+; Second in the list (right under the monitor app) so it is seen on the
+; Choose Components page without scrolling.
+Section "Start with Windows (as administrator)" SecAutostart
+    SectionIn 1
+    IfFileExists "$INSTDIR\${APP_EXE}" 0 autostart_done
+    DetailPrint "Setting ${APP_NAME} to start at logon with administrator rights..."
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\nm_autostart.ps1" -Exe "$INSTDIR\${APP_EXE}"'
+    Pop $0
+    ${If} $0 != 0
+        MessageBox MB_ICONEXCLAMATION|MB_OK "Could not set ${APP_NAME} to start with Windows (code $0).$\r$\nThe app is installed; start it from the desktop shortcut."
+    ${EndIf}
+    autostart_done:
 SectionEnd
 
 ; ── Task Manager TMOG (the real system-monitor app, bundled + auto-installed) ──
@@ -583,6 +604,14 @@ Section "Desktop & Start Menu shortcuts" SecShortcuts
     CreateDirectory "$SMPROGRAMS\Vanguard Flow NetSentinel"
     CreateShortcut "$SMPROGRAMS\Vanguard Flow NetSentinel\Vanguard Flow NetSentinel.lnk" "$INSTDIR\${APP_EXE}"
     CreateShortcut "$SMPROGRAMS\Vanguard Flow NetSentinel\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+    ; The app needs administrator rights for capture and the firewall, so the
+    ; shortcuts start it elevated (one UAC prompt per launch).
+    IfFileExists "$INSTDIR\nm_autostart.ps1" 0 sc_admin_done
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\nm_autostart.ps1" -AdminShortcut "$DESKTOP\Vanguard Flow NetSentinel.lnk"'
+    Pop $0
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\nm_autostart.ps1" -AdminShortcut "$SMPROGRAMS\Vanguard Flow NetSentinel\Vanguard Flow NetSentinel.lnk"'
+    Pop $0
+    sc_admin_done:
 SectionEnd
 
 ; ── Registration (hidden, ALWAYS runs) ─────────────────────
@@ -593,6 +622,15 @@ SectionEnd
 Section "-post" SecPost
     SetOutPath "$INSTDIR"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+    ; Start-with-Windows unticked on this install: remove a task an earlier install made.
+    SectionGetFlags ${SecAutostart} $0
+    IntOp $0 $0 & ${SF_SELECTED}
+    ${If} $0 = 0
+    ${AndIf} ${FileExists} "$INSTDIR\nm_autostart.ps1"
+        nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\nm_autostart.ps1" -Remove'
+        Pop $0
+    ${EndIf}
 
     WriteRegStr   HKLM "${REG_KEY}" "DisplayName"          "${APP_NAME}"
     WriteRegStr   HKLM "${REG_KEY}" "DisplayVersion"       "${APP_VERSION}"
@@ -653,11 +691,19 @@ FunctionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecSpeedtest} "librespeed-cli, an open-source speed-test engine — needed for the speed gauges. Skipped if you already have a compatible CLI on PATH."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecWSLKali}   "Windows Subsystem for Linux + Kali Linux — a real pen-testing environment for your own network. Needs Windows 10 2004+ or Windows 11; may need one restart on a first-ever WSL install."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecClient}    "A standalone client that connects to a Vanguard Flow NetSentinel running on this or another PC and shows its dashboard, alerts, devices, quality, heatmap and outages. Install this on a second machine."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecShortcuts} "Desktop and Start Menu shortcuts."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecShortcuts} "Desktop and Start Menu shortcuts. They start the app as administrator."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "Start ${APP_NAME} automatically when you sign in to Windows, with administrator rights and no UAC prompt (a scheduled task)."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; ── Uninstaller ────────────────────────────────────────────
 Section "Uninstall"
+    ; Remove the start-at-logon task while its script is still here.
+    ; (a label, not a relative jump: a plugin call is several instructions)
+    IfFileExists "$INSTDIR\nm_autostart.ps1" 0 un_autostart_done
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\nm_autostart.ps1" -Remove'
+    Pop $0
+    un_autostart_done:
+    Delete "$INSTDIR\nm_autostart.ps1"
     Delete "$INSTDIR\${APP_EXE}"
     Delete "$INSTDIR\NetworkMonitorClient.exe"
     Delete "$INSTDIR\bg.jpg"
